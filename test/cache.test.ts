@@ -67,10 +67,12 @@ describe('OpenMeteo request sharing and rate-limit back-off', () => {
 
   it('pauses upstream calls after a 429 instead of retrying every request', async () => {
     fetchMock.mockImplementation(async () => reply(429, RATE_LIMITED))
-    expect(await om.fetchObservations(POS)).toEqual([])
-    expect(await om.fetchObservations({ latitude: 10, longitude: 10 })).toEqual(
-      []
+    await expect(om.fetchObservations(POS)).rejects.toThrow(
+      'Open-Meteo request failed (429) Daily API request limit exceeded'
     )
+    await expect(
+      om.fetchObservations({ latitude: 10, longitude: 10 })
+    ).rejects.toThrow('requests are paused')
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     vi.advanceTimersByTime(OpenMeteo.MIN_PAUSE_MS + 1000)
@@ -81,14 +83,15 @@ describe('OpenMeteo request sharing and rate-limit back-off', () => {
 
   it('doubles the pause on consecutive 429s, up to the maximum', async () => {
     fetchMock.mockImplementation(async () => reply(429, RATE_LIMITED))
-    await om.fetchObservations(POS) // pause 1 min
+    const request = () => expect(om.fetchObservations(POS)).rejects.toThrow()
+    await request() // pause 1 min
     vi.advanceTimersByTime(OpenMeteo.MIN_PAUSE_MS + 1000)
-    await om.fetchObservations(POS) // pause 2 min
+    await request() // pause 2 min
     vi.advanceTimersByTime(OpenMeteo.MIN_PAUSE_MS + 1000)
-    await om.fetchObservations(POS) // still paused: no call
+    await request() // still paused: no call
     expect(fetchMock).toHaveBeenCalledTimes(2)
     vi.advanceTimersByTime(OpenMeteo.MIN_PAUSE_MS)
-    await om.fetchObservations(POS)
+    await request()
     expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 
@@ -105,6 +108,104 @@ describe('OpenMeteo request sharing and rate-limit back-off', () => {
     await om.fetchObservations(POS)
     fetchMock.mockImplementation(async () => reply(429, RATE_LIMITED))
     vi.advanceTimersByTime(OpenMeteo.STALE_MS + 1000)
-    expect(await om.fetchObservations(POS)).toEqual([])
+    await expect(om.fetchObservations(POS)).rejects.toThrow('429')
+  })
+})
+
+describe('OpenMeteo failures and empty forecasts', () => {
+  const HOURLY = {
+    latitude: 39,
+    longitude: 1.5,
+    hourly: { time: [] }
+  }
+  const DAY = 1790035200
+  const DAILY = {
+    latitude: 39,
+    longitude: 1.5,
+    daily: {
+      time: [DAY],
+      weather_code: [3],
+      temperature_2m_max: [20],
+      temperature_2m_min: [10],
+      sunrise: [DAY],
+      sunset: [DAY],
+      uv_index_max: [1],
+      wind_speed_10m_max: [5],
+      wind_gusts_10m_max: [8],
+      wind_direction_10m_dominant: [90],
+      precipitation_probability_max: [10]
+    }
+  }
+  const OVERLOADED = { error: true, reason: 'The service is overloaded' }
+  let om: OpenMeteo
+
+  const answer = (respond: (url: string) => unknown) =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => respond(url))
+    )
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    om = new OpenMeteo({ apiKey: '', cacheTTL: 10 })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('answers with an empty list when Open-Meteo has no data for the place', async () => {
+    answer(() => reply(200, HOURLY))
+    expect(await om.fetchForecasts(POS, 'point')).toEqual([])
+  })
+
+  it('throws the reason when Open-Meteo is overloaded, for every kind of request', async () => {
+    answer(() => reply(503, OVERLOADED))
+    const message = 'Open-Meteo request failed (503) The service is overloaded'
+    await expect(om.fetchForecasts(POS, 'point')).rejects.toThrow(message)
+    await expect(om.fetchForecasts(POS, 'daily')).rejects.toThrow(message)
+    await expect(om.fetchObservations(POS)).rejects.toThrow(message)
+  })
+
+  it('throws when Open-Meteo cannot be reached', async () => {
+    answer(() => {
+      throw new TypeError('fetch failed')
+    })
+    await expect(om.fetchForecasts(POS, 'point')).rejects.toThrow(
+      'Open-Meteo could not be reached'
+    )
+  })
+
+  it('gives the status when the failure has no JSON body', async () => {
+    answer(() => ({
+      ok: false,
+      status: 502,
+      json: async () => JSON.parse('<html>')
+    }))
+    await expect(om.fetchObservations(POS)).rejects.toThrow(
+      'Open-Meteo request failed (502)'
+    )
+  })
+
+  it('asks again after a failure instead of remembering it', async () => {
+    answer(() => reply(503, OVERLOADED))
+    await expect(om.fetchObservations(POS)).rejects.toThrow()
+    answer(() => reply(200, CURRENT))
+    expect(await om.fetchObservations(POS)).toHaveLength(1)
+  })
+
+  it('keeps the forecast when only the marine request fails', async () => {
+    answer((url) =>
+      url.includes('marine-api') ? reply(503, OVERLOADED) : reply(200, HOURLY)
+    )
+    expect(await om.fetchForecasts(POS, 'point')).toEqual([])
+  })
+
+  it('keeps the daily forecast when only the hourly request for its symbols fails', async () => {
+    answer((url) =>
+      url.includes('&daily=') ? reply(200, DAILY) : reply(503, OVERLOADED)
+    )
+    expect(await om.fetchForecasts(POS, 'daily')).toHaveLength(1)
   })
 })
