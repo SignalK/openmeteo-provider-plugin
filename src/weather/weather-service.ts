@@ -17,6 +17,9 @@ let server: OpenMeteoProviderApp
 let pluginId: string
 let weatherService: OpenMeteo
 
+const errorReason = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err)
+
 const providerRegistration = {
   name: weatherServiceName,
   methods: {
@@ -24,8 +27,10 @@ const providerRegistration = {
       try {
         const r = await weatherService.fetchObservations(position, options)
         return r
-      } catch {
-        throw new Error('Error fetching observation data from provider!')
+      } catch (err) {
+        throw new Error(
+          `Error fetching observation data from provider! ${errorReason(err)}`
+        )
       }
     },
     getForecasts: async (
@@ -36,8 +41,10 @@ const providerRegistration = {
       try {
         const r = await weatherService.fetchForecasts(position, type, options)
         return r
-      } catch {
-        throw new Error('Error fetching observation data from provider!')
+      } catch (err) {
+        throw new Error(
+          `Error fetching forecast data from provider! ${errorReason(err)}`
+        )
       }
     },
     getWarnings: () => {

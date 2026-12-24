@@ -178,8 +178,7 @@ export class OpenMeteo {
   // Requests for a key that is already being fetched wait for that fetch
   // instead of starting another one (a plotter's wind grid, or several
   // devices asking at once, would otherwise each reach Open-Meteo).
-  private inflight: Map<string, Promise<OMServiceResponse | undefined>> =
-    new Map()
+  private inflight: Map<string, Promise<OMServiceResponse>> = new Map()
   // After a 429 Open-Meteo is not asked again until pausedUntil. Each
   // consecutive 429 doubles the pause, from MIN_PAUSE_MS up to MAX_PAUSE_MS;
   // a successful response resets it. Meanwhile requests are answered from
@@ -234,17 +233,24 @@ export class OpenMeteo {
 
   /** Cached data for key, or the result of load(), fetched once however
    *  many requests ask for it at the same time. If load() fails, or
-   *  Open-Meteo is paused after a 429, a stale entry is returned instead. */
+   *  Open-Meteo is paused after a 429, a stale entry is returned instead.
+   *  Without one the failure is thrown, so that a client can tell it from a
+   *  forecast that is empty. */
   private getOrFetch(
     key: string,
-    load: () => Promise<OMServiceResponse | undefined>
-  ): Promise<OMServiceResponse | undefined> {
+    load: () => Promise<OMServiceResponse>
+  ): Promise<OMServiceResponse> {
     const cached = this.getFromCache(key)
     if (cached) {
       return Promise.resolve(cached)
     }
     if (Date.now() < this.pausedUntil) {
-      return Promise.resolve(this.getStale(key))
+      const stale = this.getStale(key)
+      return stale
+        ? Promise.resolve(stale)
+        : Promise.reject(
+            new Error('Open-Meteo rate limit reached, requests are paused')
+          )
     }
     const pending = this.inflight.get(key)
     if (pending) {
@@ -252,11 +258,15 @@ export class OpenMeteo {
     }
     const request = load()
       .then((data) => {
-        if (data) {
-          this.setCache(key, data)
-          return data
+        this.setCache(key, data)
+        return data
+      })
+      .catch((err) => {
+        const stale = this.getStale(key)
+        if (stale) {
+          return stale
         }
-        return this.getStale(key)
+        throw err
       })
       .finally(() => this.inflight.delete(key))
     this.inflight.set(key, request)
@@ -385,38 +395,41 @@ export class OpenMeteo {
    */
   private fetchFromService = async (
     url: string
-  ): Promise<OMServiceResponse | undefined> => {
+  ): Promise<OMServiceResponse> => {
+    let res: Response
     try {
-      const res = await fetch(url)
-      const data = await res.json()
-      if (res.status === 429) {
-        this.pauseMs = Math.min(
-          Math.max(OpenMeteo.MIN_PAUSE_MS, this.pauseMs * 2),
-          OpenMeteo.MAX_PAUSE_MS
-        )
-        this.pausedUntil = Date.now() + this.pauseMs
-        console.log(
-          `** open-meteo rate limited (${
-            (data as { reason?: string }).reason ?? '429'
-          }), pausing requests for ${this.pauseMs / 60000} min`
-        )
-        return undefined
-      }
-      // Open-Meteo signals failures (e.g. rate limiting) with an error body.
-      if (!res.ok || (data as { error?: boolean }).error) {
-        console.log(
-          '** open-meteo request failed!',
-          res.status,
-          (data as { reason?: string }).reason ?? ''
-        )
-        return undefined
-      }
-      this.pauseMs = 0
-      return data as OMServiceResponse
+      res = await fetch(url)
     } catch (err) {
       console.log('** open-meteo fetch error!', err)
-      return undefined
+      throw new Error('Open-Meteo could not be reached')
     }
+    // Open-Meteo signals failures (e.g. rate limiting) with an error body, but
+    // a proxy or an overloaded server may answer with something that isn't JSON.
+    const data:
+      | (OMServiceResponse & { error?: boolean; reason?: string })
+      | undefined = await res.json().catch(() => undefined)
+    const reason = data?.reason ?? ''
+    if (res.status === 429) {
+      this.pauseMs = Math.min(
+        Math.max(OpenMeteo.MIN_PAUSE_MS, this.pauseMs * 2),
+        OpenMeteo.MAX_PAUSE_MS
+      )
+      this.pausedUntil = Date.now() + this.pauseMs
+      console.log(
+        `** open-meteo rate limited (${
+          reason || '429'
+        }), pausing requests for ${this.pauseMs / 60000} min`
+      )
+    } else if (!res.ok || !data || data.error) {
+      console.log('** open-meteo request failed!', res.status, reason)
+    }
+    if (!res.ok || !data || data.error) {
+      throw new Error(
+        `Open-Meteo request failed (${res.status}) ${reason}`.trim()
+      )
+    }
+    this.pauseMs = 0
+    return data
   }
 
   /**
@@ -428,15 +441,11 @@ export class OpenMeteo {
     position: Position,
     options?: WeatherReqParams
   ): Promise<WeatherData[]> => {
-    try {
-      const cacheKey = this.getCacheKey(position, 'current', options?.maxCount)
-      const wData = await this.getOrFetch(cacheKey, () =>
-        this.fetchFromService(this.getUrl(position, 'current', options))
-      )
-      return this.parseCurrent(wData)
-    } catch {
-      throw new Error(`fetching / parsing weather data!`)
-    }
+    const cacheKey = this.getCacheKey(position, 'current', options?.maxCount)
+    const wData = await this.getOrFetch(cacheKey, () =>
+      this.fetchFromService(this.getUrl(position, 'current', options))
+    )
+    return this.parseCurrent(wData)
   }
 
   /**
@@ -451,57 +460,57 @@ export class OpenMeteo {
     options?: WeatherReqParams
   ): Promise<WeatherData[]> => {
     const omType = type === 'point' ? 'hourly' : 'daily'
-    try {
-      const cacheKey = this.getCacheKey(position, omType, options?.maxCount)
-      const wData = await this.getOrFetch(cacheKey, async () => {
-        const url = this.getUrl(position, omType, options)
-        const wData = await this.fetchFromService(url)
+    const cacheKey = this.getCacheKey(position, omType, options?.maxCount)
+    const wData = await this.getOrFetch(cacheKey, async () => {
+      const url = this.getUrl(position, omType, options)
+      const wData = await this.fetchFromService(url)
 
-        // Open-Meteo serves waves / swell from a separate marine API, so merge the
-        // marine hourly series into the forecast response and parseForecasts can
-        // then populate water.*. Hourly ('point') forecasts only. Marine data is
-        // optional: a marine failure must not drop the atmospheric forecast.
-        if (wData && omType === 'hourly') {
-          try {
-            const marine = await this.fetchFromService(
-              this.getMarineUrl(position, options)
-            )
-            if (marine?.hourly) {
-              wData.hourly = { ...wData.hourly, ...marine.hourly }
-              wData.hourly_units = {
-                ...wData.hourly_units,
-                ...marine.hourly_units
-              }
+      // Open-Meteo serves waves / swell from a separate marine API, so merge the
+      // marine hourly series into the forecast response and parseForecasts can
+      // then populate water.*. Hourly ('point') forecasts only. Marine data is
+      // optional: a marine failure must not drop the atmospheric forecast.
+      if (omType === 'hourly') {
+        try {
+          const marine = await this.fetchFromService(
+            this.getMarineUrl(position, options)
+          )
+          if (marine.hourly) {
+            wData.hourly = { ...wData.hourly, ...marine.hourly }
+            wData.hourly_units = {
+              ...wData.hourly_units,
+              ...marine.hourly_units
             }
-          } catch (err) {
-            console.log('** open-meteo marine fetch error!', err)
           }
+        } catch (err) {
+          console.log('** open-meteo marine fetch error!', err)
         }
-        return wData
-      })
-
-      // Open-Meteo's own daily.weather_code is a "worst hour of the day
-      // wins" aggregate -- confirmed against live data to be persistently
-      // gloomier than e.g. the Met Office's own post-processed forecast for
-      // the same days. Blend a better per-day symbol from the full 24h of
-      // the hourly series instead -- see computeDailyModeCodes() (day, not
-      // just daylight: overnight rain/wind matters as much as daytime for
-      // a boat, and the symbol set has non-sun icons for it regardless).
-      // fetchHourlySeries() shares this same cache (keyed the same way a
-      // direct 'point' request for the same hour count would be), so this
-      // costs one extra upstream call per cacheTTL window total, not one
-      // per requesting device.
-      let hourlyForBlending: OMServiceResponse['hourly'] | undefined
-      if (omType === 'daily' && wData?.daily?.time?.length) {
-        const days = options?.maxCount ?? 5
-        const hourlySeries = await this.fetchHourlySeries(position, days * 24)
-        hourlyForBlending = hourlySeries?.hourly
       }
+      return wData
+    })
 
-      return this.parseForecasts(wData, hourlyForBlending)
-    } catch {
-      throw new Error(`fetching / parsing weather data!`)
+    // Open-Meteo's own daily.weather_code is a "worst hour of the day
+    // wins" aggregate -- confirmed against live data to be persistently
+    // gloomier than e.g. the Met Office's own post-processed forecast for
+    // the same days. Blend a better per-day symbol from the full 24h of
+    // the hourly series instead -- see computeDailyModeCodes() (day, not
+    // just daylight: overnight rain/wind matters as much as daytime for
+    // a boat, and the symbol set has non-sun icons for it regardless).
+    // fetchHourlySeries() shares this same cache (keyed the same way a
+    // direct 'point' request for the same hour count would be), so this
+    // costs one extra upstream call per cacheTTL window total, not one
+    // per requesting device.
+    let hourlyForBlending: OMServiceResponse['hourly'] | undefined
+    if (omType === 'daily' && wData?.daily?.time?.length) {
+      const days = options?.maxCount ?? 5
+      try {
+        const hourlySeries = await this.fetchHourlySeries(position, days * 24)
+        hourlyForBlending = hourlySeries.hourly
+      } catch {
+        // Only the symbols need it: Open-Meteo's own daily codes are used then.
+      }
     }
+
+    return this.parseForecasts(wData, hourlyForBlending)
   }
 
   /**
@@ -516,7 +525,7 @@ export class OpenMeteo {
   private fetchHourlySeries = async (
     position: Position,
     hours: number
-  ): Promise<OMServiceResponse | undefined> => {
+  ): Promise<OMServiceResponse> => {
     const cacheKey = this.getCacheKey(position, 'hourly', hours)
     return this.getOrFetch(cacheKey, () =>
       this.fetchFromService(
