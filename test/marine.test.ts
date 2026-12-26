@@ -50,13 +50,33 @@ function reply(status: number, body: unknown) {
   }
 }
 
+const DAILY = {
+  latitude: 26,
+  longitude: -79.8,
+  daily: {
+    time: [1789948800],
+    temperature_2m_max: [25],
+    temperature_2m_min: [15],
+    sunrise: [1789970000],
+    sunset: [1790013000],
+    uv_index_max: [5],
+    weather_code: [61], // differs from the hourly codes in FORECAST
+    precipitation_probability_max: [10],
+    wind_speed_10m_max: [12],
+    wind_direction_10m_dominant: [90],
+    wind_gusts_10m_max: [18]
+  }
+}
+
 describe('OpenMeteo marine data in point forecasts', () => {
   let fetchMock: ReturnType<typeof vi.fn>
   let om: OpenMeteo
 
   const answerMarine = (status: number, body: unknown) =>
     fetchMock.mockImplementation(async (url: string) =>
-      url.includes('marine-api') ? reply(status, body) : reply(200, FORECAST)
+      url.includes('marine-api')
+        ? reply(status, body)
+        : reply(200, url.includes('&daily=') ? DAILY : FORECAST)
     )
 
   beforeEach(() => {
@@ -67,6 +87,7 @@ describe('OpenMeteo marine data in point forecasts', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
@@ -121,5 +142,55 @@ describe('OpenMeteo marine data in point forecasts', () => {
     expect(forecasts).toHaveLength(2)
     expect(forecasts[0].wind?.speedTrue).toBe(10)
     expect(forecasts[0].water).toBeUndefined()
+  })
+
+  it('still has marine data after a daily forecast over the same hours', async () => {
+    answerMarine(200, MARINE)
+    await om.fetchForecasts(POS, 'daily', { maxCount: 1 })
+    const [first] = await om.fetchForecasts(POS, 'point', { maxCount: 24 })
+    expect(first.water?.surfaceCurrentSpeed).toBe(1.75)
+  })
+
+  it('reuses a cached point forecast for the daily symbols', async () => {
+    answerMarine(200, MARINE)
+    await om.fetchForecasts(POS, 'point', { maxCount: 24 }) // forecast + marine
+    await om.fetchForecasts(POS, 'daily', { maxCount: 1 }) // daily only
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('shares a point forecast still being fetched with the daily symbols', async () => {
+    let releaseMarine: () => void = () => undefined
+    const marineReleased = new Promise<void>((resolve) => {
+      releaseMarine = resolve
+    })
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('marine-api')) {
+        await marineReleased
+        return reply(200, MARINE)
+      }
+      return reply(200, url.includes('&daily=') ? DAILY : FORECAST)
+    })
+    const point = om.fetchForecasts(POS, 'point', { maxCount: 24 })
+    const daily = om.fetchForecasts(POS, 'daily', { maxCount: 1 })
+    // Let the daily request get as far as it can while the point one waits.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    releaseMarine()
+    await point
+    expect((await daily)[0].description).toBe('Overcast')
+    expect(fetchMock).toHaveBeenCalledTimes(3) // forecast, marine, daily
+  })
+
+  it('uses an expired point forecast for the daily symbols when the hourly request fails', async () => {
+    vi.useFakeTimers()
+    answerMarine(200, MARINE)
+    await om.fetchForecasts(POS, 'point', { maxCount: 24 })
+    vi.advanceTimersByTime(11 * 60 * 1000) // past the 10 min TTL
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes('&daily=')
+        ? reply(200, DAILY)
+        : reply(503, { error: true, reason: 'The service is overloaded' })
+    )
+    const [day] = await om.fetchForecasts(POS, 'daily', { maxCount: 1 })
+    expect(day.description).toBe('Overcast') // Open-Meteo's own is rain
   })
 })

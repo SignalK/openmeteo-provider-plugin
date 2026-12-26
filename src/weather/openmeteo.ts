@@ -491,10 +491,9 @@ export class OpenMeteo {
       // the hourly series instead -- see computeDailyModeCodes() (day, not
       // just daylight: overnight rain/wind matters as much as daytime for
       // a boat, and the symbol set has non-sun icons for it regardless).
-      // fetchHourlySeries() shares this same cache (keyed the same way a
-      // direct 'point' request for the same hour count would be), so this
-      // costs one extra upstream call per cacheTTL window total, not one
-      // per requesting device.
+      // fetchHourlySeries() caches too, so this costs at most one extra
+      // upstream call per cacheTTL window total, not one per requesting
+      // device.
       let hourlyForBlending: OMServiceResponse['hourly'] | undefined
       if (omType === 'daily' && wData?.daily?.time?.length) {
         const days = options?.maxCount ?? 5
@@ -510,23 +509,32 @@ export class OpenMeteo {
 
   /**
    * Fetches (or reuses from cache) `hours` of hourly data for position,
-   * purely to feed computeDailyModeCodes() -- deliberately shares the
-   * same cache key a direct 'point' forecast request for the same hour
-   * count would use, same reasoning as getCacheKey()'s own position-keyed
-   * (not per-device) design: 5-6 devices on the same boat asking for a
+   * purely to feed computeDailyModeCodes(). Cached per position, not per
+   * device (see getCacheKey()): 5-6 devices on the same boat asking for a
    * daily forecast within the same cacheTTL window cost one upstream
    * Open-Meteo call for this, not one per device.
+   * A 'point' forecast for the same hour count is reused when it is cached
+   * or being fetched, and an expired one when this fetch fails. The series
+   * fetched here has no marine data, so it gets a key of its own: under the
+   * 'point' key it would answer point requests without water.*.
    */
   private fetchHourlySeries = async (
     position: Position,
     hours: number
   ): Promise<OMServiceResponse | undefined> => {
-    const cacheKey = this.getCacheKey(position, 'hourly', hours)
-    return this.getOrFetch(cacheKey, () =>
+    const pointKey = this.getCacheKey(position, 'hourly', hours)
+    const point =
+      this.getFromCache(pointKey) ?? (await this.inflight.get(pointKey))
+    if (point) {
+      return point
+    }
+    const cacheKey = this.getCacheKey(position, 'hourly-no-marine', hours)
+    const series = await this.getOrFetch(cacheKey, () =>
       this.fetchFromService(
         this.getUrl(position, 'hourly', { maxCount: hours })
       )
     )
+    return series ?? this.getStale(pointKey)
   }
 
   // A precip-type WMO code present for less than this many *consecutive*
