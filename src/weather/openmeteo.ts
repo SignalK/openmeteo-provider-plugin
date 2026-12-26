@@ -104,6 +104,8 @@ interface OMServiceResponse {
     wave_height: Array<number>
     wave_direction: Array<number>
     wave_period: Array<number>
+    ocean_current_velocity: Array<number | null>
+    ocean_current_direction: Array<number | null>
     weather_code: Array<number>
   }
   daily_units: {
@@ -283,7 +285,9 @@ export class OpenMeteo {
       'swell_wave_height',
       'swell_wave_direction',
       'swell_wave_period',
-      'swell_wave_peak_period'
+      'swell_wave_peak_period',
+      'ocean_current_velocity',
+      'ocean_current_direction'
     ]
 
     // Default matches the hourly forecast horizon (getUrl) so waves cover the
@@ -703,6 +707,11 @@ export class OpenMeteo {
     if (omData && omData.hourly?.time && Array.isArray(omData.hourly.time)) {
       const forecasts = omData.hourly
       for (let i = 0; i < forecasts.time.length; ++i) {
+        // null on land, on lakes and beyond the current model's range (up to
+        // 10 days); the current fields are left out then, as 0 rad would read
+        // as north.
+        const currentSpeed = forecasts.ocean_current_velocity?.[i]
+        const currentDirection = forecasts.ocean_current_direction?.[i]
         const forecast: WeatherData = {
           date: new Date(Convert.fromUnixTime(forecasts.time[i])).toISOString(),
           type: 'point',
@@ -725,7 +734,8 @@ export class OpenMeteo {
             horizontalVisibility: forecasts.visibility[i] ?? null
           },
           // Populated when the marine series was merged in (fetchForecasts);
-          // omitted otherwise. Periods are seconds (SI), directions radians.
+          // omitted otherwise. Periods are seconds (SI), directions radians:
+          // waves and swell come from there, the current flows towards it.
           water: forecasts.wave_height
             ? {
                 waveSignificantHeight: forecasts.wave_height?.[i] ?? null,
@@ -738,7 +748,12 @@ export class OpenMeteo {
                   Convert.degreesToRadians(
                     forecasts.swell_wave_direction?.[i]
                   ) ?? null,
-                swellPeriod: forecasts.swell_wave_period?.[i] ?? null
+                swellPeriod: forecasts.swell_wave_period?.[i] ?? null,
+                surfaceCurrentSpeed: currentSpeed ?? undefined,
+                surfaceCurrentDirection:
+                  typeof currentDirection === 'number'
+                    ? Convert.degreesToRadians(currentDirection)
+                    : undefined
               }
             : undefined,
           wind: {
