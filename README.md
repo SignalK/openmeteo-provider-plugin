@@ -20,6 +20,16 @@ Requests to the Signal K server `Weather API` are passed to the plugin which the
 
 - `date` Not supported.
 
+#### Sea state and surface currents
+
+`point` forecasts also contain wave, swell and surface current data (`water`) where the Open-Meteo Marine API has it. `daily` forecasts and observations do not.
+
+- `surfaceCurrentSpeed` is in m/s and includes tidal currents.
+- `surfaceCurrentDirection` is in radians and is the direction the current flows **towards** _(wind, wave and swell directions are where they come from)_.
+- Both are left out on land, on lakes and beyond the current model's range (up to 10 days).
+
+> Note: The current model has a resolution of about 8 km, so its accuracy near the coast is limited. It is not suitable for coastal navigation. Data source: MeteoFrance SMOC, E.U. Copernicus Marine Service, via Open-Meteo.
+
 
 ## Configuration
 

@@ -104,6 +104,8 @@ interface OMServiceResponse {
     wave_height: Array<number>
     wave_direction: Array<number>
     wave_period: Array<number>
+    ocean_current_velocity: Array<number | null>
+    ocean_current_direction: Array<number | null>
     weather_code: Array<number>
   }
   daily_units: {
@@ -283,7 +285,9 @@ export class OpenMeteo {
       'swell_wave_height',
       'swell_wave_direction',
       'swell_wave_period',
-      'swell_wave_peak_period'
+      'swell_wave_peak_period',
+      'ocean_current_velocity',
+      'ocean_current_direction'
     ]
 
     // Default matches the hourly forecast horizon (getUrl) so waves cover the
@@ -487,10 +491,9 @@ export class OpenMeteo {
       // the hourly series instead -- see computeDailyModeCodes() (day, not
       // just daylight: overnight rain/wind matters as much as daytime for
       // a boat, and the symbol set has non-sun icons for it regardless).
-      // fetchHourlySeries() shares this same cache (keyed the same way a
-      // direct 'point' request for the same hour count would be), so this
-      // costs one extra upstream call per cacheTTL window total, not one
-      // per requesting device.
+      // fetchHourlySeries() caches too, so this costs at most one extra
+      // upstream call per cacheTTL window total, not one per requesting
+      // device.
       let hourlyForBlending: OMServiceResponse['hourly'] | undefined
       if (omType === 'daily' && wData?.daily?.time?.length) {
         const days = options?.maxCount ?? 5
@@ -506,23 +509,32 @@ export class OpenMeteo {
 
   /**
    * Fetches (or reuses from cache) `hours` of hourly data for position,
-   * purely to feed computeDailyModeCodes() -- deliberately shares the
-   * same cache key a direct 'point' forecast request for the same hour
-   * count would use, same reasoning as getCacheKey()'s own position-keyed
-   * (not per-device) design: 5-6 devices on the same boat asking for a
+   * purely to feed computeDailyModeCodes(). Cached per position, not per
+   * device (see getCacheKey()): 5-6 devices on the same boat asking for a
    * daily forecast within the same cacheTTL window cost one upstream
    * Open-Meteo call for this, not one per device.
+   * A 'point' forecast for the same hour count is reused when it is cached
+   * or being fetched, and an expired one when this fetch fails. The series
+   * fetched here has no marine data, so it gets a key of its own: under the
+   * 'point' key it would answer point requests without water.*.
    */
   private fetchHourlySeries = async (
     position: Position,
     hours: number
   ): Promise<OMServiceResponse | undefined> => {
-    const cacheKey = this.getCacheKey(position, 'hourly', hours)
-    return this.getOrFetch(cacheKey, () =>
+    const pointKey = this.getCacheKey(position, 'hourly', hours)
+    const point =
+      this.getFromCache(pointKey) ?? (await this.inflight.get(pointKey))
+    if (point) {
+      return point
+    }
+    const cacheKey = this.getCacheKey(position, 'hourly-no-marine', hours)
+    const series = await this.getOrFetch(cacheKey, () =>
       this.fetchFromService(
         this.getUrl(position, 'hourly', { maxCount: hours })
       )
     )
+    return series ?? this.getStale(pointKey)
   }
 
   // A precip-type WMO code present for less than this many *consecutive*
@@ -703,6 +715,11 @@ export class OpenMeteo {
     if (omData && omData.hourly?.time && Array.isArray(omData.hourly.time)) {
       const forecasts = omData.hourly
       for (let i = 0; i < forecasts.time.length; ++i) {
+        // null on land, on lakes and beyond the current model's range (up to
+        // 10 days); the current fields are left out then, as 0 rad would read
+        // as north.
+        const currentSpeed = forecasts.ocean_current_velocity?.[i]
+        const currentDirection = forecasts.ocean_current_direction?.[i]
         const forecast: WeatherData = {
           date: new Date(Convert.fromUnixTime(forecasts.time[i])).toISOString(),
           type: 'point',
@@ -725,7 +742,8 @@ export class OpenMeteo {
             horizontalVisibility: forecasts.visibility[i] ?? null
           },
           // Populated when the marine series was merged in (fetchForecasts);
-          // omitted otherwise. Periods are seconds (SI), directions radians.
+          // omitted otherwise. Periods are seconds (SI), directions radians:
+          // waves and swell come from there, the current flows towards it.
           water: forecasts.wave_height
             ? {
                 waveSignificantHeight: forecasts.wave_height?.[i] ?? null,
@@ -738,7 +756,12 @@ export class OpenMeteo {
                   Convert.degreesToRadians(
                     forecasts.swell_wave_direction?.[i]
                   ) ?? null,
-                swellPeriod: forecasts.swell_wave_period?.[i] ?? null
+                swellPeriod: forecasts.swell_wave_period?.[i] ?? null,
+                surfaceCurrentSpeed: currentSpeed ?? undefined,
+                surfaceCurrentDirection:
+                  typeof currentDirection === 'number'
+                    ? Convert.degreesToRadians(currentDirection)
+                    : undefined
               }
             : undefined,
           wind: {
